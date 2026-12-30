@@ -57,7 +57,9 @@ public:
     // |count_stats| false leaves the lookup out of the tablet metadata cache hit and miss counters, for a probe whose
     // miss does not lead to a read from storage (e.g. publish checking whether the version it is about to build
     // already exists) or for a second lookup of a key the caller has already counted.
-    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key, bool count_stats = true);
+    // A conflicting GTID is a miss: the same tablet/version can be reused after FE metadata rollback.
+    std::shared_ptr<const TabletMetadataPB> lookup_tablet_metadata(const MetacacheKey& key, bool count_stats = true,
+                                                                   int64_t expected_gtid = 0);
 
     std::shared_ptr<const TxnLogPB> lookup_txn_log(const MetacacheKey& key);
 

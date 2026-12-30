@@ -26,6 +26,7 @@
 #include "storage/del_vector.h"
 #include "storage/lake/location_provider.h"
 #include "storage/lake/tablet_manager.h"
+#include "storage/lake/tablet_metadata.h"
 #include "storage/rowset/segment.h"
 #include "storage/storage_env.h"
 
@@ -190,7 +191,8 @@ void Metacache::insert(Cache* cache, std::string_view key, CacheValue* ptr, size
     cache->release(handle);
 }
 
-std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const MetacacheKey& key, bool count_stats) {
+std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const MetacacheKey& key, bool count_stats,
+                                                                          int64_t expected_gtid) {
     auto handle = _tablet_metadata_cache->lookup(CacheKey(key.view()));
     if (handle == nullptr) {
         if (count_stats) {
@@ -203,6 +205,12 @@ std::shared_ptr<const TabletMetadataPB> Metacache::lookup_tablet_metadata(const 
     try {
         auto value = static_cast<CacheValue*>(_tablet_metadata_cache->value(handle));
         auto metadata = std::get<std::shared_ptr<const TabletMetadataPB>>(*value);
+        if (metadata && tablet_metadata_gtid_mismatch(*metadata, expected_gtid)) {
+            if (count_stats) {
+                g_metadata_cache_miss << 1;
+            }
+            return nullptr;
+        }
         if (count_stats) {
             g_metadata_cache_hit << 1;
         }

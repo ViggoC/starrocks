@@ -26,6 +26,11 @@ using MutableTabletMetadataPtr = std::shared_ptr<TabletMetadata>;
 using BundleTabletMetadataPtr = std::shared_ptr<BundleTabletMetadataPB>;
 using TabletMetadataPtrs = std::vector<TabletMetadataPtr>;
 
+// Legacy metadata and requests may omit the GTID. Use the same compatibility rule in memory and on disk.
+inline bool tablet_metadata_gtid_mismatch(const TabletMetadataPB& metadata, int64_t expected_gtid) {
+    return expected_gtid > 0 && metadata.gtid() > 0 && metadata.gtid() != expected_gtid;
+}
+
 // Sum a tablet's aggregate stats from rowset metadata WITHOUT any delvec I/O.
 // For PK tablets, subtracts the stored (approximate) num_dels; never reads delete
 // vectors (unlike get_tablet_stats's accurate/old-metadata fallback branches).

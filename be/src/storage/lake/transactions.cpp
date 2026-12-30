@@ -310,8 +310,7 @@ static StatusOr<MutableTxnLogPtr> make_shadow_rewrite_schema_change_log(TabletMa
 // cal_new_base_version(); once they are gone, a retry of a publish that already finished here would replay every
 // txn log and, for a primary key table, reload the index, only to rebuild a version that is already written. So a
 // retry (FE sets is_retry_publish when an earlier attempt was sent and did not finish) also asks storage -- the
-// datacache or object storage -- at the cost of one read. A first attempt, where new_version cannot exist yet, does
-// not.
+// datacache or object storage -- at the cost of one read. A first attempt skips this storage probe.
 static StatusOr<TabletMetadataPtr> lookup_published_new_version(TabletManager* tablet_mgr,
                                                                 const PublishTabletInfo& tablet_info,
                                                                 int64_t base_version, int64_t new_version,
@@ -336,9 +335,10 @@ static StatusOr<TabletMetadataPtr> lookup_published_new_version(TabletManager* t
         tablet_mgr->metacache()->erase(MetacacheKey::tablet_metadata(new_metadata_path));
         return nullptr;
     }
-    // Not counted in the cache hit and miss metrics: a first attempt always misses here, whatever the cache capacity.
+    // After FE rollback a different transaction may have published this version. A batch publishes
+    // the last transaction's GTID. Treat a mismatch like a cold cache and follow the usual retry/apply path.
     if (auto cached_new_metadata = tablet_mgr->metacache()->lookup_tablet_metadata(
-                MetacacheKey::tablet_metadata(new_metadata_path), /*count_stats=*/false);
+                MetacacheKey::tablet_metadata(new_metadata_path), /*count_stats=*/false, txns.back().gtid());
         cached_new_metadata != nullptr) {
         // The retries may be caused by some tablets failing to publish in a partition
         // set the following log as debug log to prevent excessive logging

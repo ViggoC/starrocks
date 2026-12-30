@@ -791,6 +791,97 @@ protected:
     std::shared_ptr<TabletMetadataPB> _tablet_metadata;
 };
 
+// FE rolls back to v1 after B published v2. C must publish its own rowset even when B is cached.
+TEST_F(PublishMetadataCacheStatsTest, republish_same_version_after_rollback) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    auto publish = [&](int64_t gtid, int64_t rows) {
+        auto txn = TEST_txn_info(next_id(), time(nullptr));
+        txn.set_gtid(gtid);
+        auto log = make_txn_log(tablet_id, txn.txn_id());
+        log->mutable_op_write()->mutable_rowset()->set_num_rows(rows);
+        CHECK_OK(_tablet_mgr->put_txn_log(log));
+        std::vector<TxnInfoPB> txns{txn};
+        return publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 2, txns,
+                               /*skip_write_tablet_metadata=*/false);
+    };
+    ASSIGN_OR_ABORT(auto b, publish(101, 1));
+    ASSERT_EQ(101, b->gtid());
+    ASSIGN_OR_ABORT(auto c, publish(102, 2));
+    ASSERT_EQ(102, c->gtid());
+    ASSERT_EQ(1, c->rowsets_size());
+    EXPECT_EQ(2, c->rowsets(0).num_rows());
+
+    _tablet_mgr->prune_metacache();
+    ASSIGN_OR_ABORT(auto stored, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+    EXPECT_EQ(102, stored->gtid());
+    ASSERT_EQ(1, stored->rowsets_size());
+    EXPECT_EQ(2, stored->rowsets(0).num_rows());
+}
+
+TEST_F(PublishMetadataCacheStatsTest, missing_log_cannot_reuse_another_commit) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    auto b = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    b->set_version(2);
+    b->set_gtid(101);
+    ASSERT_OK(_tablet_mgr->cache_tablet_metadata(b));
+
+    std::vector<TxnInfoPB> txns{TEST_txn_info(next_id(), time(nullptr))};
+    auto publish = [&](int64_t gtid) {
+        txns.back().set_gtid(gtid);
+        return publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 2, txns,
+                               /*skip_write_tablet_metadata=*/false);
+    };
+    // Without a log or a durable v2 these successes must come from the cache.
+    ASSERT_OK(publish(101).status());
+    ASSERT_OK(publish(0).status());
+    // Neither the initial lookup nor the fallback on a missing log may return B for C.
+    EXPECT_TRUE(publish(102).status().is_not_found());
+}
+
+TEST_F(PublishMetadataCacheStatsTest, retry_reads_matching_durable_version_over_stale_cache) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    auto current = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    current->set_version(2);
+    current->set_gtid(101);
+    ASSERT_OK(_tablet_mgr->put_tablet_metadata(current));
+
+    // Another CN published the requested version. This CN still has the previous history in memory.
+    auto stale = std::make_shared<TabletMetadataPB>(*current);
+    stale->set_gtid(102);
+    const auto path = _tablet_mgr->tablet_metadata_location(tablet_id, 2);
+    _tablet_mgr->metacache()->cache_tablet_metadata(MetacacheKey::tablet_metadata(path), stale);
+
+    std::vector<TxnInfoPB> txns{TEST_txn_info(next_id(), time(nullptr))};
+    txns.back().set_gtid(current->gtid());
+    ASSIGN_OR_ABORT(auto result, publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 2, txns,
+                                                 /*skip_write_tablet_metadata=*/false, /*fe_built_version=*/0,
+                                                 InitialMetadataOrder::kPerTabletFirst, /*is_retry_publish=*/true));
+    EXPECT_EQ(101, result->gtid());
+    ASSIGN_OR_ABORT(auto cached, _tablet_mgr->get_tablet_metadata(tablet_id, 2));
+    EXPECT_EQ(101, cached->gtid());
+}
+
+TEST_F(PublishMetadataCacheStatsTest, bundled_batch_replaces_cached_version_using_last_gtid) {
+    const int64_t tablet_id = _tablet_metadata->id();
+    std::vector<TxnInfoPB> txns{TEST_txn_info(next_id(), time(nullptr)), TEST_txn_info(next_id(), time(nullptr))};
+    txns.front().set_gtid(101);
+    txns.back().set_gtid(102);
+    for (const auto& txn : txns) {
+        ASSERT_OK(_tablet_mgr->put_txn_log(make_txn_log(tablet_id, txn.txn_id())));
+    }
+    auto stale = std::make_shared<TabletMetadataPB>(*_tablet_metadata);
+    stale->set_version(3);
+    stale->set_gtid(txns.front().gtid());
+    ASSERT_OK(_tablet_mgr->cache_tablet_metadata(stale));
+
+    ASSIGN_OR_ABORT(auto published, publish_version(_tablet_mgr.get(), PublishTabletInfo(tablet_id), 1, 3, txns,
+                                                    /*skip_write_tablet_metadata=*/true));
+    EXPECT_EQ(102, published->gtid());
+    // The bundle writer must see the replacement, even without passing an expected GTID.
+    ASSIGN_OR_ABORT(auto cached, _tablet_mgr->get_tablet_metadata(tablet_id, 3));
+    EXPECT_EQ(102, cached->gtid());
+}
+
 TEST_F(PublishMetadataCacheStatsTest, counts_only_the_base_version_read) {
     // The base version is cached.
     publish(2, /*file_bundling=*/false, /*expected_hits=*/1, /*expected_misses=*/0);

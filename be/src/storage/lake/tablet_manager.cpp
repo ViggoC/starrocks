@@ -669,7 +669,7 @@ StatusOr<TabletMetadataPtr> TabletManager::get_partial_tablet_metadata(int64_t t
         return Status::Corruption(fmt::format("bad partial_meta of tablet {} version {}", tablet_id, version));
     }
     normalize_tablet_metadata_after_load(metadata.get());
-    if (expected_gtid > 0 && metadata->gtid() > 0 && expected_gtid != metadata->gtid()) {
+    if (tablet_metadata_gtid_mismatch(*metadata, expected_gtid)) {
         return Status::NotFound("Not found expected tablet metadata");
     }
     return metadata;
@@ -678,7 +678,7 @@ StatusOr<TabletMetadataPtr> TabletManager::get_partial_tablet_metadata(int64_t t
 Status TabletManager::cache_tablet_metadata(const TabletMetadataPtr& metadata) {
     auto metadata_location = tablet_metadata_location(metadata->id(), metadata->version());
     if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(metadata_location),
-                                                      /*count_stats=*/false);
+                                                      /*count_stats=*/false, metadata->gtid());
         ptr != nullptr) {
         return Status::OK();
     }
@@ -939,7 +939,7 @@ StatusOr<TabletMetadataPtr> TabletManager::load_tablet_metadata(const string& me
     // pre-feature BE, so the migrated readers (which only consume segment_metas) work.
     normalize_tablet_metadata_after_load(metadata.get());
 
-    if (expected_gtid > 0 && metadata->gtid() > 0 && expected_gtid != metadata->gtid()) {
+    if (tablet_metadata_gtid_mismatch(*metadata, expected_gtid)) {
         auto drop_status = drop_local_cache(metadata_location);
         if (!drop_status.ok()) {
             LOG(WARNING) << "clear dirty cache for " << metadata_location << " failed, "
@@ -968,7 +968,7 @@ StatusOr<TabletMetadataPtr> TabletManager::load_shared_initial_metadata(const st
 
     TabletMetadataPtr shared;
     if (!cache_opts.skip_meta_cache) {
-        shared = _metacache->lookup_tablet_metadata(cache_key);
+        shared = _metacache->lookup_tablet_metadata(cache_key, /*count_stats=*/true, expected_gtid);
     }
     if (shared == nullptr) {
         // Cached regardless of |cache_opts.fill_meta_cache|. That flag is how publish keeps a tablet's
@@ -1079,7 +1079,9 @@ StatusOr<TabletMetadataPtr> TabletManager::get_tablet_metadata_impl(const string
                                                                     const std::shared_ptr<FileSystem>& fs,
                                                                     InitialMetadataOrder initial_order) {
     if (!cache_opts.skip_meta_cache) {
-        if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(path)); ptr != nullptr) {
+        if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(path),
+                                                          /*count_stats=*/true, expected_gtid);
+            ptr != nullptr) {
             TRACE("got cached tablet metadata");
             return ptr;
         }
@@ -1371,7 +1373,7 @@ StatusOr<TabletMetadataPtr> TabletManager::get_single_tablet_metadata_impl(int64
     if (!cache_opts.skip_meta_cache) {
         // Not counted: get_tablet_metadata_impl() has already counted its own lookup of this key.
         if (auto ptr = _metacache->lookup_tablet_metadata(MetacacheKey::tablet_metadata(tablet_path),
-                                                          /*count_stats=*/false);
+                                                          /*count_stats=*/false, expected_gtid);
             ptr != nullptr) {
             return ptr;
         }
@@ -1447,7 +1449,7 @@ StatusOr<TabletMetadataPtr> TabletManager::get_single_tablet_metadata_impl(int64
         }
     }
 
-    if (expected_gtid > 0 && metadata->gtid() > 0 && expected_gtid != metadata->gtid()) {
+    if (tablet_metadata_gtid_mismatch(*metadata, expected_gtid)) {
         // The stale bytes came from the bundle file, not from the per-tablet file named by |tablet_path|.
         auto drop_status = drop_local_cache(path);
         if (!drop_status.ok()) {
